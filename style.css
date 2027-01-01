@@ -24,7 +24,6 @@ fieldset b{display:block;font-size:1.15rem}
 fieldset small{display:block;font-size:.9rem;line-height:1.35;color:var(--soft)}
 fieldset input:checked+span{border-color:var(--accent);background:var(--tint)}
 fieldset input:focus-visible+span,#drop:focus-within,button:focus-visible,a:focus-visible,#link:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
-fieldset:disabled{display:none}
 #drop{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:270px;padding:24px;text-align:center;border:2px dashed var(--accent);border-radius:18px;background:var(--card);cursor:pointer;transition:background .15s}
 #drop:hover,body.over #drop{background:var(--tint)}
 #drop input{position:absolute;opacity:0;width:1px;height:1px}
@@ -37,6 +36,7 @@ body.sharing #drop svg{display:none}
 body.sharing #drop strong{font-size:1.05rem;margin:0}
 body.sharing #send{display:flex;flex-direction:column}
 body.sharing #share{order:-1}
+body.sharing #modes{order:-2}
 body.sharing #send>h1{display:none}
 .linkbox{display:flex;gap:24px;align-items:center;padding:24px;border-radius:18px;background:var(--tint)}
 .linkmain{flex:1;min-width:0}

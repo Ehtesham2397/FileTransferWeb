@@ -1,7 +1,8 @@
 'use strict';
-const CHUNK = 64 * 1024;
-const WINDOW = 16 * 1024 * 1024;     // most data in flight before the receiver confirms
-const ACK_EVERY = 1024 * 1024;
+const CHUNK = 16 * 1024;             // direct connections; relay.js sets its own sizes
+const ACK_DIRECT = 64 * 1024, ACK_RELAY = 1024 * 1024;
+const MIN_WINDOW = 512 * 1024, MAX_WINDOW = 4 * 1024 * 1024;
+const GIVE_UP = 5 * 60 * 1000;       // how long a broken download keeps trying to reconnect
 const TO_DISK = 200 * 1024 * 1024;   // above this, write straight to disk where supported
 
 const $ = id => document.getElementById(id);
@@ -31,7 +32,8 @@ function row(list, name, meta) {
 }
 
 /* ---------- Sending ---------- */
-let lobby = null, files = [], conns = new Set(), busy = 0, wake = null;
+// While sharing, Local and Global each have their own lobby and link, both active.
+let shares = null, files = [], conns = new Set(), busy = 0, wake = null;
 const mode = () => document.querySelector('[name=mode]:checked').value;
 const fileList = () => JSON.stringify({ t: 'list', files: files.map(f => ({ name: f.name, size: f.size })) });
 
@@ -40,106 +42,160 @@ function addFiles(list) {
   if (!added.length) return;
   files.push(...added);
   for (const f of added) row($('sendFiles'), f.name, size(f.size));
-  if (lobby) conns.forEach(c => c.open && c.send(fileList()));
+  if (shares) conns.forEach(c => c.open && c.send(fileList()));
   else startSharing();
 }
 
 function startSharing() {
-  const m = mode();
-  const day = today();
-  const secret = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))).replace(/\+/g, '-').replace(/\//g, '_').slice(0, 22);
   document.body.classList.add('sharing');
-  $('modes').disabled = true;
   $('dropTitle').textContent = 'Add more files';
+  $('modesTitle').textContent = 'Both links work at the same time. Pick one to show:';
   show($('share'), true);
-  const mine = lobby = new Lobby(secret, day, m, {
-    conn: serve,
-    ready() {
-      if (lobby !== mine) return;
-      if (!conns.size) status('sendStatus', 'Waiting for someone to open the link.');
-      if ($('link').value) return;
-      const url = location.origin + location.pathname + '#' + m + '-' + day + secret;
-      $('link').value = url;
-      $('shareTitle').textContent = m === 'local' ? 'Your link for this network' : 'Your link for anywhere';
-      $('copy').disabled = false;
-      show($('native'), !!navigator.share);
+  show($('native'), !!navigator.share);
+  const mine = shares = {};
+  for (const m of ['local', 'global']) {
+    const day = today();
+    const secret = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))).replace(/\+/g, '-').replace(/\//g, '_').slice(0, 22);
+    const share = mine[m] = { url: '', trouble: false };
+    share.lobby = new Lobby(secret, day, m, {
+      conn: (c, relayed) => serve(c, m, relayed),
+      ready() {
+        share.url ||= location.origin + location.pathname + '#' + m + '-' + day + secret;
+        share.trouble = false;
+        if (shares === mine) showLink();
+      },
+      trouble() { share.trouble = true; if (shares === mine) showLink(); },
+    });
+  }
+  showLink();
+  keepAwake();
+}
+
+// Shows the link for the chosen mode. Changing the choice doesn't stop the other link.
+function showLink() {
+  const m = mode(), { url, trouble } = shares[m];
+  if ($('link').value !== url) {
+    $('link').value = url;
+    $('qr').replaceChildren();
+    if (url) {
       const q = qrcode(0, 'M'); q.addData(url); q.make();
       $('qr').innerHTML = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
-    },
-    trouble() {
-      if (lobby !== mine || conns.size) return;
-      status('sendStatus', 'The connection service can’t be reached. Check your internet. Retrying…', true);
-    },
-  });
-  keepAwake();
+    }
+  }
+  $('shareTitle').textContent = !url ? 'Creating your link…' : m === 'local' ? 'Your link for this network' : 'Your link for anywhere';
+  $('copy').disabled = $('native').disabled = !url;
+  if (trouble && !conns.size) status('sendStatus', 'The connection service can’t be reached. Check your internet. Retrying…', true);
+  else status('sendStatus', url && !conns.size ? 'Waiting for someone to open a link.' : '');
 }
 
 async function keepAwake() {
   try { wake = await navigator.wakeLock?.request('screen'); } catch { /* optional */ }
 }
-document.addEventListener('visibilitychange', () => { if (lobby && !document.hidden) keepAwake(); });
+document.addEventListener('visibilitychange', () => { if (shares && !document.hidden) keepAwake(); });
 
-function serve(conn, relayed) {
-  let ui, acked = 0, wakeUp = null, queue = Promise.resolve(), finished = 0;
+/* How much unconfirmed data to allow. Browsers send in bursts that overflow
+   buffers, lose packets and then slow to a crawl, so keep only about twice what
+   the connection can carry in one round trip. */
+function pacer(fixed) {
+  let size = fixed || MIN_WINDOW, best = Infinity, marks = [], history = [];
+  return {
+    get size() { return size; },
+    sent(n) { if (!fixed && (!marks.length || n - marks.at(-1).n >= ACK_DIRECT)) marks.push({ n, t: performance.now() }); },
+    confirmed(n) {
+      if (fixed) return;
+      const now = performance.now();
+      while (marks.length && marks[0].n <= n) best = Math.min(best, now - marks.shift().t);
+      history.push({ n, t: now });
+      while (history.length > 2 && now - history[0].t > 500) history.shift();
+      const span = now - history[0].t;
+      if (span < 50 || best === Infinity) return;
+      const perMs = (n - history[0].n) / span;
+      size = Math.min(MAX_WINDOW, Math.max(MIN_WINDOW, 2 * perMs * best));
+    },
+  };
+}
+
+// Receivers by the id they introduce themselves with, so a reconnect reuses its row.
+const people = new Map();
+
+function serve(conn, m, relayed) {
+  let me = null, acked = 0, pace = null, shown = 0, wakeUp = null, queue = Promise.resolve(), sending = false;
   const poke = () => { wakeUp?.(); wakeUp = null; };
   const pause = () => new Promise(r => { wakeUp = r; });
 
-  async function sendFile(i) {
+  async function sendFile(i, from) {
     const f = files[i];
     if (!f || !conn.open) return;
     const dc = conn.dataChannel, chunk = conn.chunk || CHUNK;
     dc.bufferedAmountLowThreshold = 512 * 1024;
     dc.onbufferedamountlow = poke;
-    acked = 0;
+    acked = from;
+    pace = pacer(conn.window);
+    sending = true;
     busy++;
     try {
-      for (let pos = 0; pos < f.size;) {
-        const block = await f.slice(pos, pos + 1024 * 1024).arrayBuffer();
-        for (let o = 0; o < block.byteLength; o += chunk) {
-          while (conn.open && (dc.bufferedAmount > (conn.buffer || 2 * 1024 * 1024) || pos + o - acked > (conn.window || WINDOW))) await pause();
+      for (let pos = from; pos < f.size;) {
+        const block = new Uint8Array(await f.slice(pos, pos + 1024 * 1024).arrayBuffer());
+        for (let o = 0; o < block.length; o += chunk) {
+          const piece = block.subarray(o, o + chunk), end = pos + o + piece.length;
+          while (conn.open && (dc.bufferedAmount > (conn.buffer || 2 * 1024 * 1024) || end - acked > pace.size)) await pause();
           if (!conn.open) return;
-          dc.send(block.slice(o, o + chunk));
+          dc.send(piece);
+          pace.sent(end);
         }
-        pos += block.byteLength;
+        pos += block.length;
       }
       while (conn.open && acked < f.size) await pause();
-      if (conn.open) { finished++; ui.progress(null); ui.meta(`Received ${f.name} (${finished} sent)`); }
+      if (conn.open) { me.finished++; me.ui.progress(null); me.ui.meta(`Received ${f.name} (${me.finished} sent)`); }
     } catch {
       if (conn.open) conn.send(JSON.stringify({ t: 'fail', i }));
-      ui.progress(null);
-      ui.meta(`Could not read ${f.name}. It may have been moved or changed.`);
-    } finally { busy--; }
+      me.ui.progress(null);
+      me.ui.meta(`Could not read ${f.name}. It may have been moved or changed.`);
+    } finally { busy--; if (conn.open) sending = false; }
   }
 
   conn.on('open', () => {
     conns.add(conn);
-    status('sendStatus', '');
-    ui = row($('peers'), 'Someone opened your link', relayed ? 'Connected through the relay' : 'Connected');
+    showLink();
     conn.send(fileList());
   });
   conn.on('data', d => {
-    if (typeof d !== 'string') return;
-    let m; try { m = JSON.parse(d); } catch { return; }
-    if (m.t === 'get') queue = queue.then(() => sendFile(m.i));
-    if (m.t === 'ack') {
-      acked = m.n;
-      const f = files[m.i];
-      if (f && acked < f.size) { ui.progress(acked / f.size); ui.meta(`Sending ${f.name}: ${size(acked)} of ${size(f.size)}`); }
+    if (typeof d !== 'string' || !conns.has(conn)) return;
+    let msg; try { msg = JSON.parse(d); } catch { return; }
+    if (msg.t === 'hi' && !me) {
+      me = people.get(msg.who);
+      if (!me) people.set(msg.who, me = { finished: 0, ui: row($('peers'), `Someone opened your ${m === 'local' ? 'Local' : 'Global'} link`, '') });
+      const old = me.conn;
+      me.conn = conn;
+      if (old && old !== conn) old.close();
+      me.ui.meta(relayed ? 'Connected through the relay' : 'Connected');
+    }
+    if (!me) return;
+    if (msg.t === 'get') queue = queue.then(() => sendFile(msg.i, msg.from || 0));
+    if (msg.t === 'ack') {
+      acked = msg.n;
+      pace?.confirmed(acked);
+      const f = files[msg.i];
+      if (f && acked < f.size && performance.now() - shown > 200) {
+        shown = performance.now();
+        me.ui.progress(acked / f.size);
+        me.ui.meta(`Sending ${f.name}: ${size(acked)} of ${size(f.size)}`);
+      }
       poke();
     }
   });
-  const gone = () => {
+  conn.on('close', () => {
     poke();
     if (!conns.delete(conn)) return;
-    ui.progress(null);
-    ui.meta(finished ? `Left after ${finished} ${finished === 1 ? 'download' : 'downloads'}` : 'Left');
-    if (!conns.size) status('sendStatus', 'Waiting for someone to open the link.');
-  };
-  conn.on('close', gone);
+    if (shares) showLink();
+    if (!me || me.conn !== conn) return;
+    me.ui.meta(sending ? 'Connection lost. It continues by itself when they reconnect.'
+      : me.finished ? `Left after ${me.finished} ${me.finished === 1 ? 'download' : 'downloads'}` : 'Left');
+  });
 }
 
 $('picker').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
-document.querySelectorAll('[name=mode]').forEach(r => { r.onchange = () => { document.body.dataset.mode = mode(); }; });
+document.querySelectorAll('[name=mode]').forEach(r => { r.onchange = () => { document.body.dataset.mode = mode(); if (shares) showLink(); }; });
 document.body.dataset.mode = mode();
 let depth = 0;
 const receiving = () => !$('receive').hidden;
@@ -165,7 +221,11 @@ $('link').onfocus = e => e.target.select();
 $('native').onclick = () => navigator.share({ title: 'Files for you', url: $('link').value }).catch(() => {});
 $('reset').onclick = () => {
   if (busy && !confirm('A download is still running. Stop sharing anyway?')) return;
-  const old = lobby; lobby = null; old?.close();
+  const old = shares; shares = null;
+  // Say goodbye first, so receivers know not to wait for a reconnect.
+  conns.forEach(c => c.send(JSON.stringify({ t: 'bye' })));
+  setTimeout(() => { for (const m in old) old[m].lobby.close(); }, 500);
+  people.clear();
   wake?.release().catch(() => {}); wake = null;
   files = []; conns.clear();
   for (const id of ['sendFiles', 'peers', 'qr']) $(id).replaceChildren();
@@ -174,10 +234,10 @@ $('reset').onclick = () => {
   status('sendStatus', '');
   show($('share'), false);
   document.body.classList.remove('sharing');
-  $('modes').disabled = false;
+  $('modesTitle').textContent = 'Where is the other person?';
   $('dropTitle').textContent = 'Drop files here';
 };
-addEventListener('beforeunload', e => { if (lobby || job) e.preventDefault(); });
+addEventListener('beforeunload', e => { if (shares || job) e.preventDefault(); });
 
 /* ---------- Receiving ---------- */
 let job = null;   // the file being downloaded now
@@ -203,14 +263,48 @@ async function receive(m, day, secret) {
     status('recvStatus', text[1], true);
   }
 
-  try {
-    ({ conn, relayed } = await dial(secret, day, m, () => {
-      $('recvTitle').textContent = 'Connecting through the relay…';
-    }));
-  } catch (e) { return stop(e.message); }
-  conn.on('data', onData);
-  conn.on('close', () => stop('closed'));
-  if (conn.closed) stop('closed');
+  const who = hex(crypto.getRandomValues(new Uint8Array(8)));
+  async function connect() {
+    const r = await dial(secret, day, m, () => {
+      if (!rows.length) $('recvTitle').textContent = 'Connecting through the relay…';
+    });
+    if (over) return r.conn.close();
+    conn = r.conn; relayed = r.relayed;
+    const c = conn;
+    c.on('data', d => { if (c === conn) onData(d); });
+    c.on('close', () => { if (c === conn) reconnect(); });
+    c.send(JSON.stringify({ t: 'hi', who }));
+    if (c.closed) reconnect();
+  }
+  // Phones pause pages in the background, so losing the connection is normal.
+  // Keep what has arrived and carry on from there.
+  async function reconnect() {
+    if (over) return;
+    conn = null;
+    const until = Date.now() + GIVE_UP;
+    if (job) { job.live = false; rows[job.i].ui.meta(`Paused at ${size(job.got)} of ${size(rows[job.i].size)}`); }
+    status('recvStatus', 'Connection lost. Reconnecting… If the sender’s page is in the background, ask them to open it. If they closed it, ask for a new link.', true);
+    while (!over && Date.now() < until) {
+      try { return await connect(); } catch { await wait(1500); }
+    }
+    stop('closed');
+  }
+  async function resume() {
+    const j = job;
+    if (!j) return next();
+    if (j.live) return;
+    await j.chain;   // let everything that arrived be saved first
+    if (job !== j || j.live || !conn?.open) return;
+    begin(j);
+  }
+  function begin(j) {
+    j.live = true;
+    j.acked = j.from = j.got;
+    j.start = performance.now();
+    conn.send(JSON.stringify({ t: 'get', i: j.i, from: j.got }));
+  }
+
+  try { await connect(); } catch (e) { return stop(e.message); }
 
   function onData(d) {
     if (typeof d !== 'string') return onChunk(d);
@@ -220,7 +314,9 @@ async function receive(m, day, secret) {
       $('recvTitle').textContent = rows.length === 1 ? 'A file for you' : `${rows.length} files for you`;
       status('recvStatus', 'Only open files from people you trust.' + (relayed ? ' A direct connection didn’t work, so these come through a slower relay.' : ''));
       show($('all'), rows.length > 1);
+      resume();
     }
+    if (msg.t === 'bye') stop('closed');
     if (msg.t === 'fail' && job?.i === msg.i) fail('The sender could not read this file');
   }
   function addRow(f) {
@@ -240,19 +336,19 @@ async function receive(m, day, secret) {
     catch { r.btn.disabled = false; return; }   // save dialog cancelled
     if (over) { sink.abort(); return; }
     r.ui.meta('Waiting…');
-    waiting.push({ i, sink, got: 0, acked: 0, start: 0, chain: Promise.resolve() });
+    waiting.push({ i, sink, got: 0, acked: 0, from: 0, start: 0, shown: 0, live: false, chain: Promise.resolve() });
     next();
   }
   function next() {
-    if (job || over || !waiting.length) return;
+    if (job || over || !waiting.length || !conn?.open) return;
     job = waiting.shift();
-    job.start = performance.now();
-    conn.send(JSON.stringify({ t: 'get', i: job.i }));
+    begin(job);
+    keepAwake();
     if (!rows[job.i].size) finish(job);
   }
   function onChunk(buf) {
     const j = job;
-    if (!j) return;
+    if (!j?.live) return;
     const r = rows[j.i];
     j.got += buf.byteLength;
     const got = j.got;
@@ -260,15 +356,16 @@ async function receive(m, day, secret) {
     j.chain = j.chain.then(async () => {
       if (job !== j) return;
       await j.sink.write(buf);
-      if (got - j.acked < ACK_EVERY && got < r.size) return;
+      if (got - j.acked < (relayed ? ACK_RELAY : ACK_DIRECT) && got < r.size) return;
       if (got === r.size) await finish(j);
-      else {
-        const speed = got / ((performance.now() - j.start) / 1000);
+      else if (performance.now() - j.shown > 200) {
+        j.shown = performance.now();
+        const speed = (got - j.from) / ((j.shown - j.start) / 1000);
         r.ui.progress(got / r.size);
         r.ui.meta(`${size(got)} of ${size(r.size)}, ${size(speed)}/s`);
       }
       j.acked = got;
-      if (conn.open) conn.send(JSON.stringify({ t: 'ack', i: j.i, n: got }));
+      if (conn?.open) conn.send(JSON.stringify({ t: 'ack', i: j.i, n: got }));
       if (job !== j) next();
     }).catch(() => { if (job === j) { stop('closed'); status('recvStatus', 'The file could not be saved. Check your free space and try again.', true); } });
   }

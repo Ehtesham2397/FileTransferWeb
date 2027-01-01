@@ -16,11 +16,11 @@ Live: https://ehtesham2397.github.io/FileTransferWeb/
 | `relay.js` | Encrypted channel through a Firebase Realtime Database |
 | `database.rules.json` | Who can read and write in that database |
 
-Relayed pieces are encrypted in the browser and deleted as soon as they are read. The key is only in the share link.
+Both links are active at the same time while sharing. Relayed pieces are encrypted in the browser and deleted as soon as they are read. The key is only in the share link.
 
 ## Limits
 
-- The sender must keep the page open until the download finishes.
+- The sender must keep the page open until the download finishes. If the connection drops, for example while a phone has the page in the background, the download resumes by itself for up to 5 minutes.
 - Both devices need internet to open the page and find each other, even in Local mode.
 - The database is on Firebase's free plan. Its monthly download limit (10 GB) covers roughly 7 GB of relayed files. Direct transfers don't count.
 

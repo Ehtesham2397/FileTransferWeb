@@ -1,7 +1,7 @@
 'use strict';
 /* How two browsers find each other:
-   1. The sender waits in a "lobby" whose name comes from the secret in the link.
-   2. The receiver leaves a note there, and both open an encrypted RelayConn.
+   1. The sender listens to an inbox whose name comes from the secret in the link.
+   2. The receiver's first message there opens an encrypted RelayConn between them.
    3. Over it they swap WebRTC details and try to connect directly.
    4. If that fails, Global keeps using the RelayConn for the file. Local never does,
       so in Local mode file data stays on the network. */
@@ -17,14 +17,23 @@ class DirectConn {
     this.pc = pc; this.dataChannel = dc; this.handlers = {}; this.closed = false;
     dc.binaryType = 'arraybuffer';
     dc.onopen = () => this.emit('open');
-    dc.onmessage = e => this.emit('data', e.data);
+    // The other side may speak before anyone listens here, so keep early messages.
+    this.early = [];
+    dc.onmessage = e => { if (this.early) this.early.push(e.data); else this.emit('data', e.data); };
     dc.onclose = () => this.close();
     pc.onconnectionstatechange = () => { if (['failed', 'closed'].includes(pc.connectionState)) this.close(); };
     this.leave = () => this.close();
     addEventListener('pagehide', this.leave);
   }
   get open() { return !this.closed && this.dataChannel.readyState === 'open'; }
-  on(name, fn) { (this.handlers[name] ??= []).push(fn); }
+  on(name, fn) {
+    (this.handlers[name] ??= []).push(fn);
+    if (name === 'data' && this.early) queueMicrotask(() => {
+      const early = this.early || [];
+      this.early = null;
+      early.forEach(d => this.emit('data', d));
+    });
+  }
   emit(name, value) { (this.handlers[name] || []).forEach(fn => fn(value)); }
   send(data) { if (this.open) this.dataChannel.send(data); }
   close() {
@@ -46,7 +55,7 @@ async function gathered(pc) {
 /* ---------- Sender ---------- */
 class Lobby {
   constructor(secret, day, mode, on) {
-    Object.assign(this, { secret, mode, on, channels: new Set(), seen: new Set(), closed: false });
+    Object.assign(this, { secret, mode, on, channels: new Set(), relays: new Map(), closed: false });
     roomName('lobby:' + secret).then(room => {
       this.url = `${RELAY_URL}/r/${day}/${room}/a`;
       this.listen();
@@ -55,6 +64,10 @@ class Lobby {
     });
     this.online = () => this.url && this.listen();
     addEventListener('online', this.online);
+    // A paused page wakes up with a dead connection, so check as soon as it is back.
+    this.visible = () => { if (!document.hidden && Date.now() - this.heard > 35000) this.online(); };
+    document.addEventListener('visibilitychange', this.visible);
+    document.addEventListener('resume', this.online);
   }
   listen() {
     if (this.closed) return;
@@ -67,19 +80,25 @@ class Lobby {
       this.on.ready();
       const { path, data } = JSON.parse(e.data);
       if (data == null) return;
-      if (path === '/') for (const k in data) this.join(k, data[k]);
-      else this.join(path.slice(1), data);
+      if (path === '/') for (const k in data) this.route(k, data[k]);
+      else this.route(path.slice(1), data);
     });
     es.onerror = () => {
       this.on.trouble();
       if (es.readyState === EventSource.CLOSED) setTimeout(() => { if (this.events === es) this.listen(); }, 3000);
     };
   }
+  // Passes an inbox entry to the channel of the receiver that wrote it.
+  route(name, value) {
+    const [, id, day, k] = name.match(/^([0-9a-f]{32})_([0-3])_(s\d+|h|z)$/) || [];
+    if (!id) return;
+    if (!this.relays.has(id) && k === 's0') this.relays.set(id, this.join(id, +day));
+    const ch = this.relays.get(id);
+    if (ch && !ch.closed) ch.take(k, value);
+    else if (ch) relayRequest('DELETE', `${this.url}/${name}`).catch(() => {});   // arrived after it closed
+  }
   join(id, day) {
-    if (!/^[0-9a-f]{32}$/.test(id) || ![0, 1, 2, 3].includes(day) || this.seen.has(id)) return;
-    this.seen.add(id);
-    relayRequest('DELETE', `${this.url}/${id}`).catch(() => {});
-    const ch = new RelayConn(this.secret, id, day, true);
+    const ch = new RelayConn(this.secret, id, day, this.url, true);
     this.channels.add(ch);
     let direct = null;
     const giveUp = setTimeout(() => { direct?.close(); ch.close(); }, 60000);
@@ -117,11 +136,14 @@ class Lobby {
         ch.send(JSON.stringify({ answer }));
       }
     });
+    return ch;
   }
   close() {
     this.closed = true;
     clearInterval(this.watch);
     removeEventListener('online', this.online);
+    document.removeEventListener('visibilitychange', this.visible);
+    document.removeEventListener('resume', this.online);
     this.events?.close();
     this.channels.forEach(c => c.close());
   }
@@ -132,12 +154,11 @@ class Lobby {
 async function dial(secret, lobbyDay, mode, onRelay) {
   const id = hex(crypto.getRandomValues(new Uint8Array(16)));
   const day = today();
-  const note = `${RELAY_URL}/r/${lobbyDay}/${await roomName('lobby:' + secret)}/a/${id}`;
-  const ch = new RelayConn(secret, id, day, false);
+  const inbox = `${RELAY_URL}/r/${lobbyDay}/${await roomName('lobby:' + secret)}/a`;
+  const ch = new RelayConn(secret, id, day, inbox, false);
   let direct = null;
   const fail = why => {
-    relayRequest('DELETE', note).catch(() => {});
-    ch.handlers = {}; ch.close(why === 'offline'); direct?.close();
+    ch.handlers = {}; ch.close(); direct?.close();
     throw new Error(why);
   };
   const reply = new Promise(r => {
@@ -157,10 +178,6 @@ async function dial(secret, lobbyDay, mode, onRelay) {
     direct.on('close', () => r(false));
   });
   ch.send(JSON.stringify({ offer }));
-  for (let attempt = 0; ; attempt++) {
-    try { await relayRequest('PUT', note, day); break; }
-    catch { if (attempt === 5) fail('service'); await wait(2000); }
-  }
   const m = await Promise.race([reply, wait(20000).then(() => 'late')]);
   if (m === 'late') fail('offline');
   if (!m) fail('service');
