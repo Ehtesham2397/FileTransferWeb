@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DropLink: send files with a link</title>
+<meta name="description" content="Drop a file, get a link, and send it straight to another device on your Wi-Fi or anywhere in the world.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b7a4b'/%3E%3Cpath d='M16 7v14m-6-6 6 6 6-6M9 25h14' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-mode="local">
+<header><a class="brand" href="./" id="home">DropLink</a></header>
+
+<main>
+  <section id="send">
+    <h1>Drop a file, share the link.</h1>
+
+    <fieldset id="modes">
+      <legend>Where is the other person?</legend>
+      <label><input type="radio" name="mode" value="local" checked>
+        <span><b>Local</b><small>On the same Wi-Fi or network</small></span></label>
+      <label><input type="radio" name="mode" value="global">
+        <span><b>Global</b><small>Anywhere, on any network</small></span></label>
+    </fieldset>
+
+    <label id="drop">
+      <input type="file" id="picker" multiple>
+      <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 8v24m-10-10 10 10 10-10M10 40h28"/></svg>
+      <strong id="dropTitle">Drop files here</strong>
+      <span>or click to choose them</span>
+    </label>
+
+    <div id="share" hidden>
+      <div class="linkbox">
+        <div class="linkmain">
+          <h2 id="shareTitle">Creating your link…</h2>
+          <input id="link" readonly aria-label="Share link">
+          <div class="row">
+            <button id="copy" class="primary" disabled>Copy link</button>
+            <button id="native" hidden>Share…</button>
+            <button id="reset">Stop sharing</button>
+          </div>
+          <p class="note"><b>Keep this page open</b> until the download finishes. Files go straight from this device, so the link stops working when you close it.</p>
+        </div>
+        <div id="qr" role="img" aria-label="QR code for the share link"></div>
+      </div>
+      <p id="sendStatus" class="status" role="status"></p>
+      <ul id="peers" class="list"></ul>
+      <h3>Files in this link</h3>
+      <ul id="sendFiles" class="list"></ul>
+    </div>
+  </section>
+
+  <section id="receive" hidden>
+    <h1 id="recvTitle">Connecting to the sender…</h1>
+    <p id="recvStatus" class="status" role="status"></p>
+    <ul id="recvFiles" class="list"></ul>
+    <div class="row">
+      <button id="all" class="primary" hidden>Download all</button>
+      <button id="retry" hidden>Try again</button>
+    </div>
+  </section>
+</main>
+
+<footer>Files are encrypted on the way and are never stored on a server.</footer>
+<script src="vendor/peerjs.min.js"></script>
+<script src="vendor/qrcode.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
