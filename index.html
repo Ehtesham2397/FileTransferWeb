@@ -6,6 +6,7 @@
 <title>DropLink: send files with a link</title>
 <meta name="description" content="Drop a file, get a link, and send it straight to another device on your Wi-Fi or anywhere in the world.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b7a4b'/%3E%3Cpath d='M16 7v14m-6-6 6 6 6-6M9 25h14' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://waizmallapitesting-default-rtdb.asia-southeast1.firebasedatabase.app" crossorigin>
 <link rel="stylesheet" href="style.css">
 </head>
 <body data-mode="local">
@@ -62,9 +63,10 @@
   </section>
 </main>
 
-<footer>Files are encrypted on the way and are never stored on a server.</footer>
-<script src="vendor/peerjs.min.js"></script>
+<footer>Files are encrypted on the way and are never kept on a server.</footer>
 <script src="vendor/qrcode.js"></script>
+<script src="relay.js"></script>
+<script src="connect.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

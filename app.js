@@ -1,14 +1,4 @@
 'use strict';
-/* Both modes send files browser-to-browser over WebRTC. A public PeerJS server
-   only introduces the two browsers; file data never goes through it.
-   local : no STUN/TURN, so only direct addresses on the same network can connect.
-   global: STUN finds each side's public address so the two can connect across routers. */
-const ICE = {
-  local: [],
-  global: [
-    { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
-  ],
-};
 const CHUNK = 64 * 1024;
 const WINDOW = 16 * 1024 * 1024;     // most data in flight before the receiver confirms
 const ACK_EVERY = 1024 * 1024;
@@ -16,7 +6,6 @@ const TO_DISK = 200 * 1024 * 1024;   // above this, write straight to disk where
 
 const $ = id => document.getElementById(id);
 const show = (el, on) => { el.hidden = !on; };
-const OFFLINE = ['network', 'server-error', 'socket-error', 'socket-closed'];
 const size = n => {
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0;
@@ -24,10 +13,6 @@ const size = n => {
   return (i && n < 10 ? n.toFixed(1) : Math.round(n)) + ' ' + u[i];
 };
 const status = (id, text, bad) => { $(id).textContent = text; $(id).classList.toggle('bad', !!bad); };
-const makePeer = (mode, id) => {
-  const opts = { config: { iceServers: ICE[mode] }, debug: 0 };
-  return id ? new Peer(id, opts) : new Peer(opts);
-};
 function row(list, name, meta) {
   const li = document.createElement('li'), n = document.createElement('span'), m = document.createElement('span');
   n.className = 'name'; n.textContent = name;
@@ -46,7 +31,7 @@ function row(list, name, meta) {
 }
 
 /* ---------- Sending ---------- */
-let peer = null, files = [], conns = new Set(), busy = 0, wake = null;
+let lobby = null, files = [], conns = new Set(), busy = 0, wake = null;
 const mode = () => document.querySelector('[name=mode]:checked').value;
 const fileList = () => JSON.stringify({ t: 'list', files: files.map(f => ({ name: f.name, size: f.size })) });
 
@@ -55,53 +40,46 @@ function addFiles(list) {
   if (!added.length) return;
   files.push(...added);
   for (const f of added) row($('sendFiles'), f.name, size(f.size));
-  if (peer) conns.forEach(c => c.open && c.send(fileList()));
+  if (lobby) conns.forEach(c => c.open && c.send(fileList()));
   else startSharing();
 }
 
 function startSharing() {
   const m = mode();
-  const id = 'dl' + [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, '0')).join('');
+  const day = today();
+  const secret = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))).replace(/\+/g, '-').replace(/\//g, '_').slice(0, 22);
   document.body.classList.add('sharing');
   $('modes').disabled = true;
   $('dropTitle').textContent = 'Add more files';
   show($('share'), true);
-  openPeer(m, id);
-  keepAwake();
-}
-
-function openPeer(m, id) {
-  const p = peer = makePeer(m, id);
-  p.on('open', () => {
-    const url = location.origin + location.pathname + '#' + m + '-' + id;
-    $('link').value = url;
-    $('shareTitle').textContent = m === 'local' ? 'Your link for this network' : 'Your link for anywhere';
-    $('copy').disabled = false;
-    show($('native'), !!navigator.share);
-    const q = qrcode(0, 'M'); q.addData(url); q.make();
-    $('qr').innerHTML = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
-    if (!conns.size) status('sendStatus', 'Waiting for someone to open the link.');
-  });
-  p.on('connection', serve);
-  p.on('disconnected', () => setTimeout(() => { if (peer === p && !p.destroyed && p.disconnected) p.reconnect(); }, 2000));
-  // PeerJS destroys itself if the very first connection fails, so start a fresh one.
-  p.on('close', () => setTimeout(() => { if (peer === p) openPeer(m, id); }, 2000));
-  p.on('error', e => {
-    if (peer !== p) return;
-    if (!$('link').value) $('shareTitle').textContent = 'Still creating your link…';
-    if (OFFLINE.includes(e.type))
+  const mine = lobby = new Lobby(secret, day, m, {
+    conn: serve,
+    ready() {
+      if (lobby !== mine) return;
+      if (!conns.size) status('sendStatus', 'Waiting for someone to open the link.');
+      if ($('link').value) return;
+      const url = location.origin + location.pathname + '#' + m + '-' + day + secret;
+      $('link').value = url;
+      $('shareTitle').textContent = m === 'local' ? 'Your link for this network' : 'Your link for anywhere';
+      $('copy').disabled = false;
+      show($('native'), !!navigator.share);
+      const q = qrcode(0, 'M'); q.addData(url); q.make();
+      $('qr').innerHTML = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+    },
+    trouble() {
+      if (lobby !== mine || conns.size) return;
       status('sendStatus', 'The connection service can’t be reached. Check your internet. Retrying…', true);
-    else if (e.type === 'browser-incompatible')
-      status('sendStatus', 'This browser can’t send files directly. Try the latest Chrome, Edge, Firefox or Safari.', true);
+    },
   });
+  keepAwake();
 }
 
 async function keepAwake() {
   try { wake = await navigator.wakeLock?.request('screen'); } catch { /* optional */ }
 }
-document.addEventListener('visibilitychange', () => { if (peer && !document.hidden) keepAwake(); });
+document.addEventListener('visibilitychange', () => { if (lobby && !document.hidden) keepAwake(); });
 
-function serve(conn) {
+function serve(conn, relayed) {
   let ui, acked = 0, wakeUp = null, queue = Promise.resolve(), finished = 0;
   const poke = () => { wakeUp?.(); wakeUp = null; };
   const pause = () => new Promise(r => { wakeUp = r; });
@@ -109,7 +87,7 @@ function serve(conn) {
   async function sendFile(i) {
     const f = files[i];
     if (!f || !conn.open) return;
-    const dc = conn.dataChannel;
+    const dc = conn.dataChannel, chunk = conn.chunk || CHUNK;
     dc.bufferedAmountLowThreshold = 512 * 1024;
     dc.onbufferedamountlow = poke;
     acked = 0;
@@ -117,10 +95,10 @@ function serve(conn) {
     try {
       for (let pos = 0; pos < f.size;) {
         const block = await f.slice(pos, pos + 1024 * 1024).arrayBuffer();
-        for (let o = 0; o < block.byteLength; o += CHUNK) {
-          while (conn.open && (dc.bufferedAmount > 2 * 1024 * 1024 || pos + o - acked > WINDOW)) await pause();
+        for (let o = 0; o < block.byteLength; o += chunk) {
+          while (conn.open && (dc.bufferedAmount > (conn.buffer || 2 * 1024 * 1024) || pos + o - acked > (conn.window || WINDOW))) await pause();
           if (!conn.open) return;
-          dc.send(block.slice(o, o + CHUNK));
+          dc.send(block.slice(o, o + chunk));
         }
         pos += block.byteLength;
       }
@@ -136,7 +114,7 @@ function serve(conn) {
   conn.on('open', () => {
     conns.add(conn);
     status('sendStatus', '');
-    ui = row($('peers'), 'Someone opened your link', 'Connected');
+    ui = row($('peers'), 'Someone opened your link', relayed ? 'Connected through the relay' : 'Connected');
     conn.send(fileList());
   });
   conn.on('data', d => {
@@ -158,7 +136,6 @@ function serve(conn) {
     if (!conns.size) status('sendStatus', 'Waiting for someone to open the link.');
   };
   conn.on('close', gone);
-  conn.on('error', gone);
 }
 
 $('picker').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
@@ -188,7 +165,7 @@ $('link').onfocus = e => e.target.select();
 $('native').onclick = () => navigator.share({ title: 'Files for you', url: $('link').value }).catch(() => {});
 $('reset').onclick = () => {
   if (busy && !confirm('A download is still running. Stop sharing anyway?')) return;
-  const p = peer; peer = null; p?.destroy();
+  const old = lobby; lobby = null; old?.close();
   wake?.release().catch(() => {}); wake = null;
   files = []; conns.clear();
   for (const id of ['sendFiles', 'peers', 'qr']) $(id).replaceChildren();
@@ -200,66 +177,40 @@ $('reset').onclick = () => {
   $('modes').disabled = false;
   $('dropTitle').textContent = 'Drop files here';
 };
-addEventListener('beforeunload', e => { if (peer || job) e.preventDefault(); });
+addEventListener('beforeunload', e => { if (lobby || job) e.preventDefault(); });
 
 /* ---------- Receiving ---------- */
 let job = null;   // the file being downloaded now
 
-function receive(m, id) {
+async function receive(m, day, secret) {
   document.body.dataset.mode = m;
   show($('send'), false); show($('receive'), true);
-  let p, conn, rows = [], waiting = [], over = false;
+  let conn = null, relayed = false, rows = [], waiting = [], over = false;
 
-  const timer = setTimeout(() => stop(unreachable ? 'service' : 'timeout'), 30000);
   function stop(why) {
     if (over) return;
-    over = true; clearTimeout(timer);
-    const had = rows.length > 0;
+    over = true;
     if (job) { job.sink.abort(); rows[job.i].ui.progress(null); rows[job.i].ui.meta('Download interrupted'); job = null; }
     rows.forEach(r => { r.btn.disabled = true; });
-    p.destroy();
+    conn?.close();
     show($('all'), false); show($('retry'), true);
     const text = {
       offline: ['The sender isn’t online', 'Ask them to keep the DropLink page open, or to send a new link.'],
       service: ['Can’t connect', 'The connection service can’t be reached. Check your internet and try again.'],
-      browser: ['This browser isn’t supported', 'Open the link in the latest Chrome, Edge, Firefox or Safari.'],
-    }[why] || (had
-      ? ['The sender disconnected', 'They may have closed the page or lost their connection.']
-      : m === 'local'
-        ? ['Can’t reach the sender', 'This link only works on the same Wi-Fi or network. Join it and turn off any VPN, or ask for a Global link.']
-        : ['Can’t reach the sender', 'One of the two networks may be blocking direct connections. Try again, or switch Wi-Fi or mobile data.']);
+      blocked: ['Can’t reach the sender', 'This link only works on the same Wi-Fi or network. Join it and turn off any VPN, or ask for a Global link.'],
+    }[why] || ['The sender disconnected', 'They may have closed the page or lost their connection.'];
     $('recvTitle').textContent = text[0];
     status('recvStatus', text[1], true);
   }
 
-  let unreachable = false;
-  function join() {
-    p = makePeer(m);
-    p.on('open', () => { unreachable = false; dial(); });
-    p.on('error', e => {
-      if (e.type === 'peer-unavailable') return stop('offline');
-      if (e.type === 'browser-incompatible') return stop('browser');
-      if (OFFLINE.includes(e.type)) {
-        // Once the two browsers are connected, the introduction service no longer matters.
-        if (conn) return;
-        // Otherwise keep trying until the 30-second timer runs out.
-        unreachable = true;
-        p.destroy();
-        setTimeout(() => { if (!over) join(); }, 2000);
-        return;
-      }
-      stop('timeout');
-    });
-  }
-  join();
-  function dial() {
-    if (conn) return;
-    conn = p.connect(id, { serialization: 'raw', reliable: true });
-    conn.on('open', () => clearTimeout(timer));
-    conn.on('data', onData);
-    conn.on('close', () => stop('closed'));
-    conn.on('error', () => stop('closed'));
-  }
+  try {
+    ({ conn, relayed } = await dial(secret, day, m, () => {
+      $('recvTitle').textContent = 'Connecting through the relay…';
+    }));
+  } catch (e) { return stop(e.message); }
+  conn.on('data', onData);
+  conn.on('close', () => stop('closed'));
+  if (conn.closed) stop('closed');
 
   function onData(d) {
     if (typeof d !== 'string') return onChunk(d);
@@ -267,7 +218,7 @@ function receive(m, id) {
     if (msg.t === 'list') {
       msg.files.slice(rows.length).forEach(addRow);
       $('recvTitle').textContent = rows.length === 1 ? 'A file for you' : `${rows.length} files for you`;
-      status('recvStatus', 'Only open files from people you trust.');
+      status('recvStatus', 'Only open files from people you trust.' + (relayed ? ' A direct connection didn’t work, so these come through a slower relay.' : ''));
       show($('all'), rows.length > 1);
     }
     if (msg.t === 'fail' && job?.i === msg.i) fail('The sender could not read this file');
@@ -370,8 +321,8 @@ async function openSink(f) {
 $('retry').onclick = () => location.reload();
 addEventListener('hashchange', () => location.reload());
 $('home').onclick = e => { if (location.hash) { e.preventDefault(); location.href = location.pathname; } };
-const match = location.hash.match(/^#(local|global)-(dl[0-9a-f]{24})$/);
-if (match) receive(match[1], match[2]);
+const match = location.hash.match(/^#(local|global)-([0-3])([\w-]{22})$/);
+if (match) receive(match[1], match[2], match[3]);
 else if (location.hash.length > 1) {
   show($('send'), false); show($('receive'), true);
   $('recvTitle').textContent = 'This link isn’t complete';
